@@ -50,6 +50,45 @@ benchmarks/         -- Go benchmarks
 
 ## Data Flow
 
+### Overview (start here)
+
+In one line: Tikr **collapses a high-frequency stream of raw data points into one
+small summary ("bar") per fixed time window** — saving both the raw points and the
+bars locally, and forwarding the bars to Kafka.
+
+Glossary (the five terms the rest of this doc assumes):
+
+| Term | Meaning |
+|------|---------|
+| **Data point** (a.k.a. *tick*) | One measurement at an instant — e.g. a port's byte count at `12:00:00.123` |
+| **Series** | A named data stream defined by a YAML spec (`market_ticks`, `asic_metrics`) |
+| **Dimension** | Labels that split a series (e.g. `symbol`, or `device`+`port`) |
+| **Rollup / Bar** | A fixed-window (1s) summary of all points sharing the same dimensions |
+| **Bucket** | The in-memory running summary for one dimension-combo in the *current* window |
+
+```mermaid
+flowchart TD
+    subgraph s1["1 . Ingest — receive raw data"]
+        C["Client streams data points<br/>(gRPC, high frequency)"] --> B["Batcher<br/>groups points for efficient writes"]
+    end
+
+    B --> RAW["Save every raw point<br/>(local, short TTL — for detail queries)"]
+    B --> A
+
+    subgraph s2["2 . Roll up — summarize each 1-second window"]
+        A["Aggregator, per group + per 1s window:<br/>first . last . min . max . sum . count"]
+    end
+
+    A -->|"window closes -> emit ONE summary"| BAR{{"Bar = 1-second summary"}}
+
+    subgraph s3["3 . Output — store + forward"]
+        BAR --> STORE["Save bar locally<br/>(queryable)"]
+        BAR --> KAFKA["Send bar to Kafka<br/>(OTLP -> cloud / dashboards)"]
+    end
+```
+
+### Detailed flow (text)
+
 ```
 gRPC IngestTicks (client-streaming)
     |
