@@ -50,6 +50,45 @@ benchmarks/         -- Go benchmarks
 
 ## Data Flow
 
+### Overview (start here)
+
+In one line: Tikr **collapses a high-frequency stream of raw data points into one
+small summary ("bar") per fixed time window** — saving both the raw points and the
+bars locally, and forwarding the bars to Kafka.
+
+Glossary (the five terms the rest of this doc assumes):
+
+| Term | Meaning |
+|------|---------|
+| **Data point** (a.k.a. *tick*) | One measurement at an instant — e.g. a port's byte count at `12:00:00.123` |
+| **Series** | A named data stream defined by a YAML spec (`market_ticks`, `asic_metrics`) |
+| **Dimension** | Labels that split a series (e.g. `symbol`, or `device`+`port`) |
+| **Rollup / Bar** | A fixed-window (1s) summary of all points sharing the same dimensions |
+| **Bucket** | The in-memory running summary for one dimension-combo in the *current* window |
+
+```mermaid
+flowchart TD
+    subgraph s1["1 . Ingest — receive raw data"]
+        C["Client streams data points<br/>(gRPC, high frequency)"] --> B["Batcher<br/>groups points for efficient writes"]
+    end
+
+    B --> RAW["Save every raw point<br/>(local, short TTL — for detail queries)"]
+    B --> A
+
+    subgraph s2["2 . Roll up — summarize each 1-second window"]
+        A["Aggregator, per group + per 1s window:<br/>first . last . min . max . sum . count"]
+    end
+
+    A -->|"window closes -> emit ONE summary"| BAR{{"Bar = 1-second summary"}}
+
+    subgraph s3["3 . Output — store + forward"]
+        BAR --> STORE["Save bar locally<br/>(queryable)"]
+        BAR --> KAFKA["Send bar to Kafka<br/>(OTLP -> cloud / dashboards)"]
+    end
+```
+
+### Detailed flow (text)
+
 ```
 gRPC IngestTicks (client-streaming)
     |
@@ -64,6 +103,59 @@ RollupEngine (in-memory accumulators per dimension combo)
     ├──> Pebble write (prefix 0x02 = rolled-up bars)
     └──> BarHook --> KafkaProducer --> OTLP protobuf on Kafka topic
 ```
+
+### Runtime detail (current design)
+
+The diagram above is simplified. In the actual runtime a flushed bar has **two
+independent consumers**: the `barCh` channel (storage path, drained by a per-series
+`consumeBars` goroutine that writes the `0x02` bar) and the `BarHook` (Kafka path,
+called inline from the flush). The Mermaid below reflects what the code does today.
+
+```mermaid
+flowchart TD
+    C["gRPC IngestTicks (client-streaming)"] --> SVR["ingest.Server.IngestTicks"]
+    SVR --> ING["Pipeline.Ingest (route by series)"]
+    ING --> BAT["Batcher (size 5000 / latency 1ms)"]
+
+    BAT -->|handleBatch| WT["Writer.WriteTicks"]
+    WT --> DB[("Pebble: 0x01 raw ticks")]
+    BAT -->|"handleBatch: per tick"| RT["RollupEngine.ProcessTick (holds r.mu)"]
+
+    RT -->|"bucket boundary crossed"| FL["flushBucketLocked (build Bar)"]
+    FL -->|"non-blocking send"| BARCH(["barCh (buffered 1024)"])
+    FL -.->|"channel full"| DROP["barsDropped++ (storage copy lost)"]
+    FL -->|"unlock mu -> hook -> relock mu"| HOOK["BarHook = KafkaProducer (async)"]
+
+    BARCH --> CB["consumeBars goroutine (per series)"]
+    CB --> WB["Writer.WriteBar"]
+    WB --> DB2[("Pebble: 0x02 bars")]
+    CB --> SINK["bars_flushed metric + barSink (log)"]
+
+    HOOK --> KAFKA[["Kafka topic (OTLP protobuf)"]]
+
+    REAP["Reaper (ticker 10m)"] -->|DeleteRange tombstones| DB
+    REAP -->|DeleteRange tombstones| DB2
+    STALE["RollupEngine.FlushStale (defined, NO caller today)"] -.-> FL
+
+    Q["gRPC QueryTicks / QueryBars"] --> RDR["storage.Reader (lazy-TTL iterator)"]
+    RDR --> DB
+    RDR --> DB2
+```
+
+Behaviors to know about the current implementation:
+
+- **Locking:** `ProcessTick` holds `r.mu` for the whole call. `flushBucketLocked`
+  runs under `r.mu` but **releases and re-acquires** `mu` around the `hook` call
+  (so the Kafka push does not block the aggregation lock).
+- **Bar channel:** the send is **non-blocking** — if `barCh` (cap 1024) is full the
+  bar is dropped from the storage path and `barsDropped` is incremented, while the
+  `hook` (Kafka) still receives it.
+- **Idle buckets:** `FlushStale(maxAge)` exists but has **no caller** today; a
+  bucket that stops receiving ticks is emitted only when the next tick for that
+  dimension arrives or at shutdown (`FlushAll` via `Close`).
+- **Out-of-order ticks:** a tick whose bucket differs from the open bucket for its
+  dimension always flushes the open bucket and starts a new one at the tick's
+  bucket timestamp (no lateness distinction).
 
 ## Storage
 
