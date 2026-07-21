@@ -21,23 +21,35 @@ func DefaultBatcherConfig() BatcherConfig {
 	}
 }
 
+// timerCtl is the subset of *time.Timer the batcher needs. It is a seam so
+// tests can substitute a controllable timer and fire the callback deterministically.
+type timerCtl interface {
+	Stop() bool
+}
+
 // Batcher accumulates ticks into micro-batches for efficient writes.
 type Batcher struct {
 	cfg     BatcherConfig
 	flushFn func([]core.Tick) // called with each batch
 
-	mu      sync.Mutex
-	buf     []core.Tick
-	timer   *time.Timer
-	closed  bool
+	// afterFunc constructs the latency timer; defaults to time.AfterFunc.
+	// Tests override it to drive the timer callback deterministically.
+	afterFunc func(time.Duration, func()) timerCtl
+
+	mu     sync.Mutex
+	buf    []core.Tick
+	timer  timerCtl
+	gen    uint64 // batch generation; bumped on every flush so a stale timer callback no-ops
+	closed bool
 }
 
 // NewBatcher creates a batcher that calls flushFn with each accumulated batch.
 func NewBatcher(cfg BatcherConfig, flushFn func([]core.Tick)) *Batcher {
 	return &Batcher{
-		cfg:     cfg,
-		flushFn: flushFn,
-		buf:     make([]core.Tick, 0, cfg.MaxSize),
+		cfg:       cfg,
+		flushFn:   flushFn,
+		afterFunc: func(d time.Duration, f func()) timerCtl { return time.AfterFunc(d, f) },
+		buf:       make([]core.Tick, 0, cfg.MaxSize),
 	}
 }
 
@@ -52,13 +64,18 @@ func (b *Batcher) Add(tick core.Tick) {
 
 	b.buf = append(b.buf, tick)
 
-	// Start latency timer on first tick in batch
+	// Start latency timer on first tick in batch. Capture the current
+	// generation so the callback can detect if this batch was already flushed
+	// (by a size-trigger or another flush) before the timer fired — a fired
+	// timer cannot be cancelled by Stop(), so without this guard a stale
+	// callback would flush the *next* batch prematurely and stop its timer.
 	if len(b.buf) == 1 && b.cfg.MaxLatency > 0 {
-		b.timer = time.AfterFunc(b.cfg.MaxLatency, func() {
+		gen := b.gen
+		b.timer = b.afterFunc(b.cfg.MaxLatency, func() {
 			b.mu.Lock()
 			defer b.mu.Unlock()
-			if b.closed {
-				return
+			if b.closed || gen != b.gen {
+				return // closed, or this timer belongs to an already-flushed batch
 			}
 			b.flushLocked()
 		})
@@ -76,6 +93,11 @@ func (b *Batcher) flushLocked() {
 	if len(b.buf) == 0 {
 		return
 	}
+
+	// Bump the generation first: this invalidates the current batch's timer
+	// callback (whether or not Stop() below can still cancel it), so a timer
+	// that already fired becomes a no-op instead of touching the next batch.
+	b.gen++
 
 	if b.timer != nil {
 		b.timer.Stop()
